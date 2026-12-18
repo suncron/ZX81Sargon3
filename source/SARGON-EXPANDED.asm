@@ -1,7 +1,7 @@
-turn_arena: equ 29952
+turn_arena: equ 30016
 ev_zp_base: equ 30976
 history: equ 32513
-LIST_BYTES: equ 110
+LIST_BYTES: equ 123
 ev_early: equ 16444
 human_undo: equ 16484
 live_undo: equ 16493
@@ -15,11 +15,11 @@ context_promo: equ 31133
 ev_route_base: equ 32512
 EV_BULK_PAGE_DELTA: equ 104
 turn_arena_end: equ 30976
-ov_target: equ 29952
-overlay_begin: equ 29952
+ov_target: equ turn_arena
+overlay_begin: equ turn_arena
 history_limit: equ 32593
 HIST_PLIES: equ 4
-clock_end: equ 32593
+clock_end: equ mg_end ; upper stack floor while native owns the machine
 overlay_stack_floor: equ 32705
     org 16514
 ; Native keyboard front end. The installed
@@ -385,6 +385,7 @@ history_reset:
     ld h,a
     ld l,a
     ld (history_base),hl
+    call stat_clear
     ; turn_reset_state immediately follows
 
 turn_reset_state:
@@ -441,7 +442,7 @@ human_commit:
     or a
     jp nz,book_finish
     call live_snapshot ; publish the accepted human move before root/search
-search_arena: equ 29907
+search_arena: equ 30014
 turn_search:
     call ec_root
     call clock_checkpoint
@@ -458,6 +459,7 @@ turn_search:
     ld (turn_status),a
     cp 1
     jr z,turn_selected
+    call stat_clear
     cp 2
     jr z,turn_terminal
     cp 4
@@ -552,6 +554,7 @@ book_mix:
     xor h
     ret
 book_finish:
+    call stat_clear
     ld a,1
     ld (turn_status),a
     call clock_checkpoint
@@ -664,7 +667,7 @@ history_undo:
     call ec_unmake_selected
     ld a,6
     ld (turn_status),a
-    ret
+    jp stat_clear
 
 ; Explicit level change resets any retained pre-level snapshot to the
 ; new pristine clock. Undo can never reenter a discarded clock segment.
@@ -705,22 +708,25 @@ history_next: defw history
 ; history and its matching journal live outside the SAVEd payload.
 live_top:
     ld a,r
-    ld bc,0x0b01                ; leading HALT and ten visible rows
-    ld a,0xf5
+    ld bc,0x0f01                ; leading HALT and fourteen visible rows
+    ld a,0xf5                   ; keep the original first glyph scanline phase
     call 0x02b5
-live_lower:
     ld ix,live_gap
-    ld a,-111                   ; first border interval replaces 14*8 lines
+    ld a,-79                    ; four footer rows replace 32 border lines
     jr live_border
 live_board_top:
-    ; Same 26 T-state first-fetch setup as live_top. D_FILE still points
-    ; to live_banks; setting bit 4 jumps over the padded title character row.
+    ; Skip the title and stop before the footer. The resident video
+    ; bank has the required 16-byte phase for SET 4,L.
     set 4,l
     ld bc,0x0a01
     ld a,b
     cpl
     call 0x02b5
-    jr live_lower
+    jr live_search_border       ; same branch and delay as the original search path
+live_search_border:
+    ld ix,live_gap
+    ld a,-111                   ; original 14*8 search border interval
+    jr live_border
 live_gap:
     ld ix,live_bottom
     ld a,(0x4028)
@@ -774,9 +780,7 @@ live_search_begin:
     ld (tm_key),hl               ; publish the stop latch and active state atomically
     ld h,l
     ld (live_digit-1),hl
-    ld de,text_recent-33
-    ld b,5
-    jp text_move_row
+    ret                         ; the search raster never fetches the footer
 live_search_end:
     xor a
 icon_set:
@@ -833,10 +837,10 @@ text_row_address:
     ld a,c
     push bc
     ex de,hl
-    ld bc,17                    ; remaining five rows have 33-byte stride
+    ld bc,3                     ; ranks 5..2 have 19-byte stride
     cp 5
     jr c,text_row_wide
-    ld c,3                      ; ranks 7 and 6 have 19-byte stride
+    ld c,17                     ; ranks 7 and 6 have 33-byte stride
     cp 7
     jr nz,text_row_wide
     ld c,8                      ; rank 8 has 24-byte stride
@@ -846,16 +850,14 @@ text_row_wide:
     pop bc
     jr text_rank
 text_status:
-    call text_moves
+    ld de,live_move_rows
+    call list_rows
+    call stat_paint
     ld a,(lv_level)
     add a,28
     ld h,a
     ld l,49
     ld (live_digit-1),hl
-    ld hl,text_legend_data
-    ld de,text_legend
-    ld bc,10
-    ldir
     ld hl,live_banks
     ld (0x400c),hl
 live_paint_armed:
@@ -863,95 +865,15 @@ live_paint_armed:
     pop iy
     ret
 
-; The retained real-move journal is read only. The panel lists the four
-; halfmoves in order; an uncommitted input during search is not a list entry.
-text_moves:
-    ld hl,(history_base)
-    srl h
-    rr l
-    sbc a,a
-    and 1
-    inc hl
-    ld (text_number),hl
-    ld hl,history
-    ld de,text_recent
-    ld (text_side),a
-    ld b,4
-text_move_row:
-    push bc
-    push de
-    push hl
-    ld b,14
-    xor a
-text_move_clear:
-    ld (de),a
-    inc de
-    djnz text_move_clear
-    pop hl
-    pop de
-    push de
-    ld a,h                      ; HL=0 for the five clearing-only rows
-    or a
-    jr z,text_move_next
-    call list_has_move
-    jr z,text_move_next
-    push hl
-    ld hl,(text_number)
-    push de
-    call list_number_digits
-    pop hl
-    ld b,4                     ; suppress leading zeros, but never the units digit
-text_move_pad:
-    ld a,(hl)
-    cp 28
-    jr nz,text_move_label
-    ld (hl),0
-    inc hl
-    djnz text_move_pad
-text_move_label:
-    ld a,(text_side)
-    or a
-    ld a,60                    ; W
-    jr z,text_move_flip
-    ld a,39                    ; B
-    ld hl,(text_number)
-    inc hl
-    ld (text_number),hl
-text_move_flip:
-    ld (de),a
-    inc de
-    xor a
-    ld (de),a
-    inc de
-    ld a,(text_side)
-    xor 1
-    ld (text_side),a
-    pop hl
-    call list_move
-text_move_next:
-    pop de
-    push hl
-    ld hl,33
-    add hl,de
-    ex de,hl
-    pop hl
-    pop bc
-    djnz text_move_row
-    ret
-text_legend_data:
-    defb 49,38,56,57,0,50,52,59,42,56
-text_number: equ 16493
-text_side: equ 16495
-
 LIVE_THINK: equ live_icon-live_banks
 LIVE_SIZE: equ live_banks_end-live_banks
 
 ; ROM-glyph modal window, generated in borrowed evaluator memory in FAST.
 list_dfile: equ turn_arena
-; Header 31 + at most 58 move-row bytes + 19 newlines + 2 counter bytes.
-; Four plies can occupy three rows when the first move is Black.
-list_ext_end: equ list_dfile+LIST_BYTES
-list_number: equ list_ext_end-2
+; Header + 3*(22 glyphs + HALT) + 19 blank HALTs, isolated from search.
+; The shared painter's number scratch is the dead end-of-turn live undo record.
+list_number: equ live_undo
+LIST_ROW_WIDTH: equ 22
 list_open:
     call rom_fast
 list_fast_open:
@@ -991,59 +913,7 @@ list_page:
     ld de,list_dfile
     ld bc,list_header_end-list_header
     ldir
-    ld hl,(history_base)
-    srl h
-    rr l
-    inc hl
-    ld (list_number),hl
-    sbc a,a                         ; initial fragment: Black only
-    ld hl,history
-    ld b,3
-list_row:
-    push bc
-    push af
-    call list_has_move
-    jr z,list_empty
-    push hl
-    ld hl,(list_number)
-    push hl
-    inc hl
-    ld (list_number),hl
-    pop hl
-    call list_number_digits
-    xor a
-    ld (de),a
-    inc de
-    pop hl
-    pop af
-    or a
-    jr z,list_white
-    ld b,8
-list_white_blank:
-    xor a
-    ld (de),a
-    inc de
-    djnz list_white_blank
-    jr list_black
-list_white:
-    call list_move
-    call list_has_move
-    jr z,list_row_end
-    xor a
-    ld (de),a
-    inc de
-list_black:
-    call list_move
-    jr list_row_end
-list_empty:
-    pop af
-list_row_end:
-    ld a,118
-    ld (de),a
-    inc de
-    pop bc
-    xor a
-    djnz list_row
+    call list_rows
     ld b,19
     ld a,118
 list_blank:
@@ -1051,6 +921,91 @@ list_blank:
     inc de
     djnz list_blank
     ret
+
+; DE = first row of either view. Read the chronological journal, matching
+; each first/last fragment to its proper White or Black slot. Both views
+; use the same three rows, including the black-first four-ply case.
+list_rows:
+    ld hl,(history_base)
+    srl h
+    rr l
+    inc hl
+    ld (list_number),hl
+    sbc a,a                     ; nonzero iff the first retained ply is Black
+    ld hl,history
+    ld b,3
+list_row:
+    push bc
+    push af
+    push de
+    ld b,LIST_ROW_WIDTH
+    xor a
+list_clear_row:
+    ld (de),a
+    inc de
+    djnz list_clear_row
+    ld a,118
+    ld (de),a
+    inc de
+    ex (sp),hl                  ; HL = start of row, stack = history record
+    pop bc                      ; BC = journal cursor
+    push de                     ; save next row address
+    ex de,hl                    ; DE = first cell
+    ld h,b
+    ld l,c
+    call list_has_move
+    jr z,list_empty
+    push hl
+    push de
+    ld hl,(list_number)
+    push hl
+    inc hl
+    ld (list_number),hl
+    pop hl
+    call list_number_digits
+    ld a,27                     ; period after the move number
+    ld (de),a
+    inc de
+    inc de                      ; White starts in column 7 (zero-based)
+    pop hl
+    ld b,4
+list_number_pad:
+    ld a,(hl)
+    cp 28
+    jr nz,list_number_ready
+    ld (hl),0
+    inc hl
+    djnz list_number_pad
+list_number_ready:
+    pop hl                      ; restore journal cursor
+    pop bc                      ; next row
+    pop af                      ; original color fragment
+    push bc
+    or a
+    jr z,list_white
+    ex de,hl
+    ld bc,8
+    add hl,bc
+    ex de,hl
+    jr list_black
+list_white:
+    call list_move
+    call list_has_move
+    jr z,list_row_end
+    inc de                      ; Black starts in column 15
+list_black:
+    call list_move
+list_row_end:
+    pop de
+    pop bc
+    xor a                       ; every subsequent row starts with White
+    djnz list_row
+    ret
+list_empty:
+    pop de
+    pop af
+    push de
+    jr list_row_end
 list_has_move:
     ld bc,(history_next)
     ld a,h
@@ -1084,6 +1039,23 @@ list_digit_loop:
     ld (de),a
     inc de
     ret
+stat_two_digits:
+    ld l,a
+    ld h,0
+    ld bc,-10
+    call list_digit
+    cp 28
+    jr nz,stat_units
+    dec de
+    xor a
+    ld (de),a
+    inc de
+stat_units:
+    ld a,l
+    add a,28
+    ld (de),a
+    ret
+    defs 61                      ; preserve search video bank phase
 live_banks:
     defb 118,0,0,56,38,55,44,52,51,0,46,46,46,0,0,0
 live_title_end:
@@ -1093,25 +1065,27 @@ text_rows:
 live_digit: defb 29
     defb 118
     defb 35,0,8,8,0,0,8,8,0,0,8,8,0,0,8,8,0,0
+    defb 53,49,62,0          ; PLY
+stat_ply_glyph: defb 22,22,0,41,0
+stat_done_glyph: defb 22,22,0,0,0
 live_icon: defb 118
     defb 34,0,0,0,8,8,0,0,8,8,0,0,8,8,0,0,8,8
+    defb 51,52,41,42,56,0     ; NODES
+stat_nodes_glyph: defs 8
 live_icon_low: defb 118
-    defb 33,0,8,8,0,0,8,8,0,0,8,8,0,0,8,8,0,0,0,0,0
-text_legend:
-    defs 10
-    defb 0,118
-    defb 32,0,0,0,8,8,0,0,8,8,0,0,8,8,0,0,8,8
-text_recent:
-    defb 0,0,0,0,0,0,0,0,0,0,0,0,0,0,118
-    defb 31,0,8,8,0,0,8,8,0,0,8,8,0,0,8,8,0,0
-
-    defb 0,0,0,0,0,0,0,0,0,0,0,0,0,0,118
-    defb 30,0,0,0,8,8,0,0,8,8,0,0,8,8,0,0,8,8
-
-    defb 0,0,0,0,0,0,0,0,0,0,0,0,0,0,118
-    defb 29,0,8,8,0,0,8,8,0,0,8,8,0,0,8,8,0,0
-
-    defb 0,0,0,0,0,0,0,0,0,0,0,0,0,0,118
+    defb 33,0,8,8,0,0,8,8,0,0,8,8,0,0,8,8,0,0,118
+    defb 32,0,0,0,8,8,0,0,8,8,0,0,8,8,0,0,8,8,118
+    defb 31,0,8,8,0,0,8,8,0,0,8,8,0,0,8,8,0,0,118
+    defb 30,0,0,0,8,8,0,0,8,8,0,0,8,8,0,0,8,8,118
+    defb 29,0,8,8,0,0,8,8,0,0,8,8,0,0,8,8,0,0,118
+    defb 50,52,59,42,56,118      ; MOVES
+live_move_rows:
+    defs LIST_ROW_WIDTH
+    defb 118
+    defs LIST_ROW_WIDTH
+    defb 118
+    defs LIST_ROW_WIDTH
+    defb 118
 live_banks_end:
 
 list_move:
@@ -1173,7 +1147,7 @@ list_square:
     ret
 list_promos: defb 0,51,0,54,55,39
 list_header:
-    defb 118,50,52,59,42,0,49,46,56,57,118,51,52,0,0,0,0,60,45,46,57,42,0,0,0,39,49,38,40,48,118
+    defb 118,50,52,59,42,0,49,46,56,57,118,51,52,0,0,0,0,0,60,45,46,57,42,0,0,0,39,49,38,40,48,118
 list_header_end:
 
 ui_end:
@@ -4702,57 +4676,20 @@ ev_saved_low: equ ev_bulk_base+319
 ev_saved_high: equ ev_bulk_base+351
 ev_window_low: equ ev_bulk_base+416
 ev_window_high: equ ev_bulk_base+448
-ov_stream:
-    defb 23,62,51,50,25,121,205,73,117,253,134,120,79,205,25,73
-    defb 126,205,44,93,242,2,117,201,137,22,20,78,120,95,121,253
-    defb 190,121,123,56,20,253,78,121,58,252,121,254,165,32,10,132
-    defb 17,6,120,123,32,2,14,0,136,49,21,25,117,201,205,234
-    defb 90,253,150,122,205,148,83,50,248,121,58,68,64,253,150,123
-    defb 132,11,2,249,121,134,74,131,29,133,94,131,28,4,33,68
-    defb 64,78,132,10,131,113,132,58,45,100,117,201,253,78,150,205
-    defb 247,91,62,56,50,24,121,62,64,253,78,153,205,10,73,119
-    defb 6,25,88,33,245,96,25,126,183,200,253,134,153,79,230,136
-    defb 32,100,89,33,128,121,131,15,30,250,195,117,33,248,121,112
-    defb 71,205,120,93,254,2,253,70,120,56,75,205,18,73,126,183
-    defb 32,68,58,24,121,238,128,131,112,131,61,6,126,183,40,2
-    defb 238,128,131,182,2,48,46,131,21,132,78,8,58,25,121,245
-    defb 33,25,121,113,131,14,7,245,214,8,254,192,40,11,131,108
-    defb 10,120,245,205,152,117,225,124,71,225,124,131,12,131,4,5
-    defb 25,121,4,32,137,135,141,22,33,61,64,70,205,35,93,205
-    defb 66,94,33,188,120,205,19,94,195,0,117,205,78,95,131,190
-    defb 7,6,7,88,33,14,97,25,132,190,12,79,12,13,250,76
-    defb 118,230,8,32,6,62,240,132,100,22,5,242,51,118,201,205
-    defb 9,95,200,62,15,50,22,121,58,15,123,183,32,111,58,13
-    defb 131,5,17,50,58,225,123,33,226,123,182,230,3,254,3,32
-    defb 28,58,31,121,133,8,31,19,58,67,64,135,135,103,111,34
-    defb 6,125,6,0,62,16,205,13,94,24,9,205,144,95,34,5
-    defb 125,50,7,125,58,12,131,55,1,49,136,55,5,224,254,224
-    defb 32,27,132,55,5,192,254,192,32,18,131,55,132,54,4,1
-    defb 125,6,3,139,54,34,0,125,50,2,125,58,27,121,230,8
-    defb 204,181,119,14,15,205,235,93,14,16,205,134,92,12,121,230
-    defb 15,32,247,205,145,94,242,222,135,156,1,31,132,156,1,31
-    defb 133,156,1,29,133,156,4,238,123,33,237,137,156,1,30,143
-    defb 156,3,246,125,6,131,222,137,101,7,245,125,50,247,125,58
-    defb 28,132,156,133,55,136,156,131,55,141,156,4,241,125,6,9
-    defb 139,54,4,240,125,50,242,133,156,1,2,132,156,1,31,132
-    defb 156,1,103,131,156,1,13,131,156,4,254,7,32,245,132,158
-    defb 17,123,119,201,6,4,205,253,91,205,209,94,33,149,120,195
-    defb 3,95,131,11,6,175,50,65,64,33,133,132,12,132,9,131
-    defb 16,2,33,141,132,12,9,58,22,121,71,238,16,50,61,64
-    defb 132,21,131,112,24,50,24,121,205,35,93,78,33,63,64,113
-    defb 6,7,33,60,64,112,88,33,14,97,25,126,55,131,16,13
-    defb 63,142,79,12,13,250,237,119,230,8,204,121,91,131,26,14
-    defb 70,5,242,210,119,58,62,64,254,59,216,253,70,150,131,53
-    defb 1,126,131,129,4,3,195,235,87,0
 ; Sargon III integration search control. pyz80 include, no ORG/ROM.
-; Links s3_horizon, s3_leaf_route and the mg_* rules ABI. See README.
-; Fixed headers: projection/rule state (12), rules undo (9), evaluator journal (6).
+; Links s3_leaf_route and the mg_* rules ABI. See README.
+; Fixed frame: projection/rule state (8), rules undo (9), evaluator journal (6).
+; The synthetic root prefix owns the root peer at offset -21. Previous
+; bound (-44) is the parent's peer and read only; peer (-21) aliases its
+; parent's next (+2). Root never consumes a previous bound (not negative).
+; The last admitted ply needs its header, not a journal for a child.
 ; Only the root retains an order table (one original generator ordinal per move).
 ; The last searched move, in the existing undo, is the generator resume key.
-SC_FRAME: equ 27
+SC_FRAME: equ 23
+SC_ROOT_BIAS: equ SC_FRAME-2
 SC_PLY_LIMIT: equ 32
 SC_MAX_ROOT: equ 218           ; maximum legal root width
-SC_FIXED: equ SC_FRAME*(SC_PLY_LIMIT-1)+12+SC_MAX_ROOT
+SC_FIXED: equ SC_FRAME*(SC_PLY_LIMIT-1)+8+SC_MAX_ROOT
 
 ; A=depth cap (1..20), HL=arena start, DE=exclusive arena end.
 ; AF/BC/DE/HL clobbered, iy/IY preserved on return. No UI commit.
@@ -4764,6 +4701,8 @@ sc_search:
 sc_run:
     ld (sc_cap),a
     ld (sc_end),de
+    ld de,SC_ROOT_BIAS
+    add hl,de
     push hl
     pop iy
     xor a
@@ -4771,6 +4710,9 @@ sc_run:
     ld h,a
     ld (sc_out_score),hl
     ld (sc_status),hl            ; adjacent depth byte also starts zero
+    ld (stat_ply),hl              ; largest actually visited ply and highest completed real depth
+    ld (stat_nodes),hl
+    ld (stat_nodes+2),hl
     ld (sc_abort),a
     ld (tm_reason),a
     dec a
@@ -4794,14 +4736,14 @@ sc_valid_cap:
     ld (sc_count),a
     ld (iy+1),1
     call mg_in_check
-    ld (iy+11),a
+    ld (iy+7),a
     ld a,(sc_count)
     or a
     jr nz,sc_first_pass
     call sc_empty_full
     ld (sc_out_score),hl
     ld a,4
-    bit 0,(iy+11)
+    bit 0,(iy+7)
     jp z,sc_exit
     ld a,2
     jp sc_exit
@@ -4830,12 +4772,9 @@ sc_init_order:
     call live_search_begin
     call lv_clock_start
     ; Original first pass uses raw horizon 0 ($A264) and root phase 2.
-    ld hl,(sc_seed_prev)
-    ld (iy+2),l
-    ld (iy+3),h
     ld hl,(sc_seed_peer)
-    ld (iy+4),l
-    ld (iy+5),h
+    ld (iy-21),l
+    ld (iy-20),h
     ld hl,(sc_seed_next)
     call cover_fact_74
 
@@ -4856,7 +4795,7 @@ sc_pass:
     ld a,(sc_depth)
     sub 1
     adc a,0                     ; depth 0 and 1 both use raw root horizon 0
-    ld (iy+10),a
+    ld (iy+6),a
     ld a,(sc_count)
     ld (sc_remaining),a
     ld hl,(sc_root_list)
@@ -4943,6 +4882,7 @@ sc_root_advance:
 
     ldir
     ld a,(sc_depth)
+    ld (stat_done),a
     or a
     jr nz,sc_publish_depth
     inc a                       ; published bounded pass is a protected depth-1 result
@@ -5028,19 +4968,19 @@ sc_rotate:
 
 ; Generate child position by real MG make/undo. Parent check freezes horizon.
 ; In: iy=parent, HL=move triple. Out: HL=child raw, Carry on hard resource stop.
-; Parent frame and child arena are disjoint. A leaf can overwrite child peer,
-; which aliases parent next in the original; propagate it back after return.
+; The only cross-frame writes target the child peer, which is the
+; parent next by placement. This replaces the old copy-back on unwind.
 sc_child:
     push hl
     call tm_edge
     jp c,sc_cancel_edge
 sc_child_ply_ok:
     ld a,(iy+1)
-    cp 26
+    cp 25
     jr nz,sc_child_bound
     xor a
     ld (sc_root_cache+1),a
-    ld a,26
+    ld a,25
 sc_child_bound:
     cp SC_PLY_LIMIT
     jr nc,sc_child_no_room
@@ -5051,8 +4991,8 @@ sc_make_site:
     call mg_make
     ld c,1
     call sc_notify
-    ld b,(iy+11)
-    ld a,(iy+10)
+    ld b,(iy+7)
+    ld a,(iy+6)
     call sc_margin
     ld b,a
     ld a,(iy+0)
@@ -5060,36 +5000,19 @@ sc_make_site:
     ld c,a
     ld a,(iy+1)
     inc a
+    ld l,(iy-21)
+    ld h,(iy-20)
     ld de,SC_FRAME
     add iy,de
     ld (iy+0),c
     ld (iy+1),a
-    ld (iy+10),b
-    push iy
-    pop hl
-    ld de,4-SC_FRAME
-    add hl,de
-    ld a,(hl)
-    inc hl
-    ld (iy+2),a
-    ld (iy+6),a
-    ld a,(hl)
-    inc hl
-    ld (iy+3),a
-    ld (iy+7),a
-    ld a,(hl)
-    inc hl
-    ld (iy+4),a
-    ld a,(hl)
-    ld (iy+5),a
+    ld (iy+6),b
+    ld (iy+2),l
+    ld (iy+3),h
     jp sc_node
 sc_node_done:
-    ld c,(iy+4)
-    ld b,(iy+5)
     ld de,0-SC_FRAME
     add iy,de
-    ld (iy+6),c
-    ld (iy+7),b
     push hl
     call sc_undo_addr
 sc_undo_site:
@@ -5115,6 +5038,7 @@ sc_child_return:
 ; $62C9: route first. No additional king query before evaluation at $80-$FC.
 ; If generation follows stand pat, the local value is retained.
 sc_node:
+    call stat_visit
     ld a,(sc_depth)
     or a
     jr nz,sc_node_normal
@@ -5124,20 +5048,15 @@ sc_node:
     call sc_score_leaf
     jp sc_node_best             ; L1 pass 1 only: no further selective extension
 sc_node_normal:
-    ld a,(iy+10)
-    ld b,0
+    ld a,(iy+6)
     cp 253
-    jr c,sc_node_route
-    call mg_in_check
-    ld b,a
-    ld a,(iy+10)
-sc_node_route:
-    call s3_horizon
+    jr nc,sc_node_high
     or a
-    jr nz,sc_node_clear
+    jp p,sc_node_clear
+sc_node_score:
     call sc_score_leaf
     or a
-    jr z,sc_node_best
+    jp z,sc_node_best
     jr sc_node_gen
 sc_score_leaf:
     ld b,(iy+1)
@@ -5145,30 +5064,28 @@ sc_score_leaf:
 sc_eval_site:
     call ec_leaf
     jp ec_leaf_project
+sc_node_high:
+    call mg_in_check
+    jr z,sc_node_score
+    call cover_fact_89          ; preserve A, so reuse the already known check
+    jr sc_node_checked
 sc_node_clear:
     call cover_fact_89
 
 sc_node_gen:
     call mg_in_check
-    ld (iy+11),a
+sc_node_checked:
+    ld (iy+7),a
     call sc_node_mode
     xor a
     call mg_seek_move
     or a
     jr nz,sc_node_loop
-    bit 0,(iy+11)
+    bit 0,(iy+7)
     jr nz,sc_node_empty
-    bit 7,(iy+10)
+    bit 7,(iy+6)
     jr z,sc_node_empty
     jr sc_node_best
-sc_node_mode:
-    ld b,0
-    bit 7,(iy+10)
-    ret z
-    bit 0,(iy+11)
-    ret nz
-    inc b
-    ret
 sc_node_loop:
     jp sc_child
 sc_node_resume:
@@ -5209,15 +5126,15 @@ sc_node_empty:
 
 sc_empty_full:
     ld hl,32768
-    bit 0,(iy+11)
+    bit 0,(iy+7)
     ret z
     ld l,(iy+1)
     ld h,0
     ret
 sc_prepare_retry:
     ld (iy+0),1
-    ld (iy+4),0
-    ld (iy+5),0
+    ld (iy-21),0
+    ld (iy-20),0
     call cover_fact_74
 
     ret
@@ -5244,8 +5161,8 @@ sc_unwind_route:
     ld a,2
     ret
 sc_unwind_compare:
-    ld e,(iy+8)
-    ld d,(iy+9)
+    ld e,(iy+4)
+    ld d,(iy+5)
     call sc_cmp_hl_de
     ld a,0
     ret c
@@ -5256,19 +5173,19 @@ sc_unwind_compare:
 ; $6380?$639E after a strict improvement in negative phase.
 ; HL=negated child, DE=raw child; store best, A=1 cut / 0 continue.
 sc_negative:
-    ld (iy+8),l
-    ld (iy+9),h
+    ld (iy+4),l
+    ld (iy+5),h
     push hl
     ex de,hl
-    ld e,(iy+4)
-    ld d,(iy+5)
+    ld e,(iy-21)
+    ld d,(iy-20)
     call sc_cmp_hl_de
     pop hl
     ld a,1
     ret c
     ret z                     ; $6396: equality also cuts
-    ld e,(iy+2)
-    ld d,(iy+3)
+    ld e,(iy-44)
+    ld d,(iy-43)
     call sc_cmp_hl_de
     jr c,sc_negative_continue
     jr z,sc_negative_continue
@@ -5294,8 +5211,7 @@ sc_child_phase:
     ret
 sc_margin:
     ; $6283: B is the pre-make check flag, A is the parent horizon.
-    inc b
-    dec b
+    bit 0,b
     ret nz
     dec a
     ret
@@ -5368,7 +5284,7 @@ sc_room:
     add hl,de
     ld a,255
     ret
-; HL=one-time native root list. Discard cache before child 27 even at
+; HL=one-time native root list. Discard cache before a packed frame can overlap it, even at
 ; exactly SC_FIXED capacity; search at wider roots never uses this cache.
 sc_init_cache:
     xor a
@@ -5399,7 +5315,7 @@ sc_notify:
 sc_undo_addr:
     push iy
     pop hl
-    ld de,12
+    ld de,8
     add hl,de
     ret
 
@@ -5450,44 +5366,28 @@ sc_globals_end:
 ; Sargon III search decision slice, not a standalone chess search.
 ; All addresses in the comments refer to the Apple II's relocated code.
 
-; $62C9-$62D8. A=raw horizon byte $8F, B=raw side-to-move attack mask.
-; Return A=0 evaluate now, A=1 stage the node for generation.
-; The caller need only query attacks for raw $FD..$FF; B is ignored otherwise.
-; No writes. AF clobbered; other registers preserved.
-s3_horizon:
-        or   a
-        jp   p,s3_generate
-        cp   253
-        jr   c,s3_evaluate
-        ld   a,b
-        or   a
-        jr   nz,s3_generate
-s3_evaluate:
-        xor  a
-        ret
 s3_generate:
-        ld   a,1
+        ld a,1                       ; shared by the leaf route below
         ret
 
 ; $7165-$71A1 and $6444-$645E / $6484-$649D.
-; HL=raw evaluator result. iy addresses this 10-byte caller-owned frame:
-; +0 phase ($0E3F+ply), +1 original 1-based ply ($8C),
-; +2 previous bound ($145E/$147E+ply), +4 peer bound ($145F/$147F+ply),
-; +6 next bound ($1460/$1480+ply), +8 raw saved value ($133F/$135F+ply).
+; HL=raw evaluator result. IY addresses the packed search frame:
+; +0 phase, +1 original 1-based ply, -44 previous bound, -21 peer,
+; +2 next, +4 raw saved value. See SC_ROOT_BIAS for the synthetic root.
 ; Words little endian. Fields are a projection, not the actual Apple II memory map.
 ; Returns A=0 unwind, A=1 generation; AF/DE/HL clobbered, iy/IY preserved.
 ; Comparisons are unsigned, negation wraps, and complement is NOT negation.
 s3_leaf_route:
-        ld   (iy+8),l
-        ld   (iy+9),h
+        ld   (iy+4),l
+        ld   (iy+5),h
         bit  7,(iy+0)
         jr   z,s3_leaf_seed
         ex   de,hl
         ld   hl,0
         or   a
         sbc  hl,de                 ; -raw evaluator result
-        ld   e,(iy+4)
-        ld   d,(iy+5)
+        ld   e,(iy-21)
+        ld   d,(iy-20)
         or   a
         sbc  hl,de                 ; -result must strictly exceed peer bound
         jr   c,s3_leaf_unwind
@@ -5495,28 +5395,28 @@ s3_leaf_route:
         ld   a,(iy+1)
         cp   31
         jr   nc,s3_leaf_unwind
-        ld   l,(iy+8)
-        ld   h,(iy+9)
-        ld   e,(iy+2)
-        ld   d,(iy+3)
+        ld   l,(iy+4)
+        ld   h,(iy+5)
+        ld   e,(iy-44)
+        ld   d,(iy-43)
         or   a
         sbc  hl,de                 ; raw value must strictly exceed previous bound
         jr   c,s3_generate
         jr   z,s3_generate
-        ld   l,(iy+8)
-        ld   h,(iy+9)
+        ld   l,(iy+4)
+        ld   h,(iy+5)
         jr   s3_leaf_next
 s3_leaf_seed:
         ld   (iy+0),0
         ld   a,l
         cpl
-        ld   (iy+4),a
+        ld   (iy-21),a
         ld   a,h
         cpl
-        ld   (iy+5),a
+        ld   (iy-20),a
 s3_leaf_next:
-        ld   (iy+6),l
-        ld   (iy+7),h
+        ld   (iy+2),l
+        ld   (iy+3),h
         jr   s3_generate
 s3_leaf_unwind:
         xor  a
@@ -5603,8 +5503,8 @@ mg_gen_square:
 mg_gen_piece:
     call mg_gen_dirs
     ld a,(mg_tactical)
-    or a
-    jr nz,mg_gen_next
+    rrca
+    jr c,mg_gen_next
     ld a,(mg_kind)
     cp 4
     call z,mg_castles
@@ -5620,6 +5520,9 @@ mg_gen_next:
     sub 8
     jr mg_gen_square
 mg_gen_done:
+    ld a,(mg_tactical)
+    cp 3
+    jp z,mg_gen_to_quiet
     ld hl,(mg_out)
     ld a,(mg_overflow)
     rrca
@@ -5634,12 +5537,9 @@ mg_get:
     and 7
     add a,l
     rrca
-    ld hl,mg_board
-    add a,l
+    add a,mg_board & 255
     ld l,a
-    jp nc,mg_get_nowrap
-    inc h
-mg_get_nowrap:
+    ld h,mg_board >> 8
     ld a,(hl)
     ret
 
@@ -5961,20 +5861,28 @@ mg_try_classify:
     ld a,(mg_tactical)
     or a
     jr z,mg_try_legal
+    ld d,a
     ld a,(mg_promo)
     or a
-    jr nz,mg_try_legal
+    jr nz,mg_try_capture
     ; C still holds mg_to from mg_try, and mg_get preserves C.
     ld a,c
     call mg_get
     cp 255
-    jr nz,mg_try_legal
+    jr nz,mg_try_capture
     ld a,(mg_kind)
     or a
-    ret nz
+    jr nz,mg_try_quiet
     ld a,(mg_ep)
     cp c
+    jr z,mg_try_capture
+mg_try_quiet:
+    bit 0,d
     ret nz
+    jr mg_try_legal
+mg_try_capture:
+    bit 0,d
+    ret z
 mg_try_legal:
     call mg_probe
     ret nz
@@ -6043,12 +5951,11 @@ mg_apply:
     call mg_get
     ld (mg_moved),a
     ld (hl),255
-    call mg_capture_square
-    call mg_get
+    call mg_move_ptrs
+    ld a,(de)
     ld (mg_taken),a
-    ld (hl),255
-    ld a,(mg_to)
-    call mg_get
+    ld a,255
+    ld (de),a
     ld a,(mg_moved)
     ld b,a
     ld a,(mg_promo)
@@ -6132,13 +6039,10 @@ mg_reverse:
     ld a,(mg_moved)
     and 1
     ld (mg_side),a
-    ld a,(mg_to)
-    call mg_get
+    call mg_move_ptrs
     ld (hl),255
-    call mg_capture_square
-    call mg_get
     ld a,(mg_taken)
-    ld (hl),a
+    ld (de),a
     ld a,(mg_from)
     call mg_get
     ld a,(mg_moved)
@@ -6153,23 +6057,30 @@ mg_reverse:
     ld d,1
     jr mg_rook_castle
 
-; A = capture square. For a valid position and a generated pawn move,
-; reaching the previous EP target means the pawn came from an adjacent file.
-mg_capture_square:
+; HL = destination, DE = captured square (same pointer except for en passant).
+; For a legal pawn move onto the prior EP target the origin is on an adjacent file.
+mg_move_ptrs:
     ld a,(mg_to)
     ld b,a
+    call mg_get
     ld a,(mg_old_ep)
     cp b
-    ld a,b
-    ret nz
+    jr nz,mg_ptr_same
     ld a,(mg_moved)
     cp 2
-    ld a,b
-    ret nc
+    jr nc,mg_ptr_same
     call mg_forward
     ld c,a
     ld a,b
     sub c
+    push hl
+    call mg_get
+    ex de,hl
+    pop hl
+    ret
+mg_ptr_same:
+    ld d,h
+    ld e,l
     ret
 mg_forward:
     ld a,(mg_side)
@@ -6289,6 +6200,7 @@ mg_at_rays:
     ret z
     inc de
     ld c,a
+    ld h,mg_board >> 8        ; unchanged during empty-square continuation
     ld a,(mg_at_square)
 mg_at_ray:
     add a,c
@@ -6301,7 +6213,6 @@ mg_at_ray:
     rrca
     add a,mg_board & 255
     ld l,a
-    ld h,mg_board >> 8
     ld a,(hl)
     cp 255
     jr nz,mg_at_first_piece
@@ -6400,21 +6311,33 @@ mg_seek_record: defb 0,0,0
 mg_work_end:
 
 ; The caller initializes all state, including the king square caches.
-mg_board:
-    defs 64
-mg_side:
-    defs 1
-mg_castling:
-    defs 1
-mg_ep:
-    defs 1
-mg_clock:
-    defs 2
-mg_wking:
-    defs 1
-mg_bking:
-    defs 1
-mg_end:
+sc_node_mode:
+    ld b,0
+    bit 0,(iy+7)
+    ret nz
+    inc b
+    bit 7,(iy+6)
+    ret nz
+    inc b
+    bit 1,(iy+7)
+    ret nz
+    inc b
+    ret
+
+mg_gen_to_quiet:
+    set 1,(iy+7)              ; only this search-only mode owns the frame
+    ld b,2
+    xor a
+    jp mg_seek_move            ; piece/ray calls are fully unwound here
+
+mg_board: equ history_limit
+mg_side: equ mg_board+64
+mg_castling: equ mg_side+1
+mg_ep: equ mg_side+2
+mg_clock: equ mg_side+3
+mg_wking: equ mg_side+5
+mg_bking: equ mg_side+6
+mg_end: equ mg_side+7
 
 ; Native rules -> permanent evaluator slots. Flat development composition.
 ; CALL ec_root with the 32 slot squares/types/moved, promotion masks and
@@ -6501,13 +6424,13 @@ ec_unmake_selected:
 
 ; Called AFTER physical mg_make/mg_unmake. iy is the live parent frame;
 ; HL points to the 9-byte rules undo. iy/IY and alternate set preserved.
-; Offsets 21..26 retain the original identities, EP and old moved bytes.
+; Offsets 17..22 retain the original identities, EP and old moved bytes.
 ec_transition:
     push iy
     push iy
     pop de
     ex de,hl
-    ld bc,21
+    ld bc,17
     add hl,bc
     ex de,hl
     jr ec_transition_record
@@ -6919,31 +6842,31 @@ ec_leaf:
     ld (hl),c
     ld hl,EC_LO
     add hl,de
+    ld a,(iy-44)
+    ld (hl),a
+    inc hl
+    ld a,(iy-21)
+    ld (hl),a
+    inc hl
     ld a,(iy+2)
-    ld (hl),a
-    inc hl
-    ld a,(iy+4)
-    ld (hl),a
-    inc hl
-    ld a,(iy+6)
     ld (hl),a
     ld hl,EC_HI
     add hl,de
+    ld a,(iy-43)
+    ld (hl),a
+    inc hl
+    ld a,(iy-20)
+    ld (hl),a
+    inc hl
     ld a,(iy+3)
-    ld (hl),a
-    inc hl
-    ld a,(iy+5)
-    ld (hl),a
-    inc hl
-    ld a,(iy+7)
     ld (hl),a
     call ec_map_ready         ; all consumed bytes are fresh before evaluator entry
     call ev_leaf
     ld hl,(EC_SCORE)
     ret
  ec_leaf_project:
-    ld (iy+8),l
-    ld (iy+9),h
+    ld (iy+4),l
+    ld (iy+5),h
     ld e,(iy+1)
     ld d,0
     ld hl,EC_MODE
@@ -6953,17 +6876,17 @@ ec_leaf:
     ld hl,EC_LO+1
     add hl,de
     ld a,(hl)
-    ld (iy+4),a
+    ld (iy-21),a
     inc hl
     ld a,(hl)
-    ld (iy+6),a
+    ld (iy+2),a
     ld hl,EC_HI+1
     add hl,de
     ld a,(hl)
-    ld (iy+5),a
+    ld (iy-20),a
     inc hl
     ld a,(hl)
-    ld (iy+7),a
+    ld (iy+3),a
     ld a,(EC_ROUTE)
     ret
 
@@ -7060,7 +6983,9 @@ tm_key: defb 0
 live_thinking: defb 0
 rom_dfile: defw 0
 turn_status: defb 0
-    defs 3
+stat_ply: defb 255             ; 255 means no searched move to display
+stat_done: defb 0
+stat_nodes: defs 4             ; little-endian packed BCD, 100000000 states
 
 ; Between speculative edges (also after a full pass). Poll time once
 ; per observed frame; the manual latch is sampled even on the same frame.
@@ -7260,15 +7185,15 @@ lv_hard_yes:
     ret
 
 lv_periods:                     ; little-endian bank, engine turns per period
-    defw 5400
+    defw 300
     defb 60
-    defw 6300
+    defw 900
     defb 60
-    defw 7200
+    defw 1800
     defb 60
-    defw 8400
+    defw 3600
     defb 60
-    defw 4650
+    defw 3300
     defb 30
     defw 6600
     defb 40
@@ -7301,8 +7226,8 @@ cover_fact_10:
     ld a,(hl)
     ret
 cover_fact_16:
-    ld l,(iy+8)
-    ld h,(iy+9)
+    ld l,(iy+4)
+    ld h,(iy+5)
     ret
 cover_fact_20:
     ld (sc_out_score),hl
@@ -7359,8 +7284,8 @@ cover_fact_69:
     ld h,ev_material_base/256
     ret
 cover_fact_74:
-    ld (iy+6),l
-    ld (iy+7),h
+    ld (iy+2),l
+    ld (iy+3),h
     ret
 cover_fact_82:
     and 7
@@ -7370,9 +7295,106 @@ cover_fact_82:
     ld a,(hl)
     ret
 cover_fact_89:
-    ld (iy+8),0
-    ld (iy+9),0
+    ld (iy+4),0
+    ld (iy+5),0
     ret
+; A node is a successfully made child entering the native search node,
+; including stand-pat, terminal, repeated/researched and partial-pass visits.
+; Excludes root preparation, illegal trials, booked turns and rejected edges.
+stat_visit:
+    ld hl,stat_ply
+    ld a,(iy+1)
+    dec a                      ; the engine root uses internal ply index 1
+    cp (hl)
+    jr c,stat_count
+    ld (hl),a
+stat_count:
+    ld a,(stat_nodes+3)
+    cp 0xbb                    ; overflow sentinel: never wrap to a smaller count
+    ret z
+    ld hl,stat_nodes
+    ld b,4
+    scf
+stat_carry:
+    ld a,(hl)
+    adc a,0
+    daa
+    ld (hl),a
+    ret nc
+    inc hl
+    djnz stat_carry
+    dec hl
+    ld (hl),0xbb
+    ret
+stat_clear:
+    push af
+    ld a,255
+    ld (stat_ply),a
+    pop af
+    ret
+stat_paint:
+    ld a,(stat_ply)
+    inc a
+    jr z,stat_empty
+    dec a
+    ld de,stat_ply_glyph
+    call stat_two_digits
+    ld a,(stat_done)
+    ld de,stat_done_glyph
+    call stat_two_digits
+    ld de,stat_nodes_glyph+7
+    ld a,(stat_nodes+3)
+    cp 0xbb
+    jr nz,stat_nodes_regular
+    ld a,21                    ; '+' x8: exceeded the exact 8-digit range
+    jr stat_fill8
+stat_nodes_regular:
+    xor a
+    call stat_fill8             ; trailing spaces also clear stale digits
+    inc de                      ; first cell
+    ld hl,stat_nodes+3
+    ld bc,0x0400                ; four BCD bytes, no digit emitted yet
+stat_glyph_loop:
+    ld a,(hl)
+    rrca
+    rrca
+    rrca
+    rrca
+    call stat_digit
+    ld a,(hl)
+    dec b
+    jr z,stat_digit_force       ; keep the units digit even when zero
+    call stat_digit
+    dec hl
+    jr stat_glyph_loop
+stat_digit:
+    and 15
+    jr nz,stat_digit_write
+    bit 0,c
+    ret z
+stat_digit_force:
+    and 15
+stat_digit_write:
+    ld c,1
+    add a,28
+    ld (de),a
+    inc de
+    ret
+stat_empty:
+    ld hl,0x1616               ; ZX81 '-' glyph in both cells
+    ld (stat_ply_glyph),hl
+    ld (stat_done_glyph),hl
+    ld a,l
+    ld de,stat_nodes_glyph+7
+stat_fill8:
+    ld b,8
+stat_fill:
+    ld (de),a
+    dec de
+    djnz stat_fill
+    ret
+ov_stream:
+    include "root-packed.inc"
 ec_image_end:
 
     org turn_arena

@@ -6,7 +6,7 @@ The initial release of an unofficial Z80 port of parts of *Sargon III*, the Appl
 
 - A chessboard with coordinates that stays visible while the computer thinks. Outside search, the side panel shows the current level and recent moves.
 - Native Z80 search with iterative deepening and alpha-beta pruning, backed by Sargon III's positional evaluation and attack maps.
-- Nine timed levels, a compact opening book based on the Apple II book root, and a command to play exactly one computer half-move.
+- Nine thinking levels, a compact opening book based on the Apple II book root, and a command to play exactly one computer half-move.
 - Castling, en passant, and all four promotion choices.
 - Undo and a dedicated move-list view for the last four committed half-moves.
 
@@ -26,7 +26,7 @@ Type `E2E4` and press **NEW LINE** to move from E2 to E4 and request a computer 
 | `R` + **NEW LINE** | Start a new game. |
 | `X` + **NEW LINE** | Return to BASIC. Enter `RUN` to restart the program. |
 
-Start with level 1 for shorter replies. In representative non-book openings, level 1 took about 7–11 seconds and level 3 about 49–74 seconds. These are emulated examples, not fixed waiting times or fixed search depths.
+Start with level 1. It checks all legal moves in a short opening pass before searching selected lines more deeply. The computer normally continues thinking after that pass. A difficult position can take several minutes; two measured PAL emulator examples took about 110 and 225 seconds. Actual time varies with the position and the remaining time allowance.
 
 ## Source and build
 

@@ -441,7 +441,7 @@ human_commit:
     or a
     jp nz,book_finish
     call live_snapshot ; publish the accepted human move before root/search
-search_arena: equ 29870
+search_arena: equ 29907
 turn_search:
     call ec_root
     call clock_checkpoint
@@ -4751,7 +4751,8 @@ ov_stream:
 ; The last searched move, in the existing undo, is the generator resume key.
 SC_FRAME: equ 27
 SC_PLY_LIMIT: equ 32
-SC_FIXED: equ SC_FRAME*(SC_PLY_LIMIT-1)+12+255
+SC_MAX_ROOT: equ 218           ; maximum legal root width
+SC_FIXED: equ SC_FRAME*(SC_PLY_LIMIT-1)+12+SC_MAX_ROOT
 
 ; A=depth cap (1..20), HL=arena start, DE=exclusive arena end.
 ; AF/BC/DE/HL clobbered, iy/IY preserved on return. No UI commit.
@@ -4766,10 +4767,10 @@ sc_run:
     push hl
     pop iy
     xor a
-    ld (sc_out_depth),a
-    ld (sc_out_score),a
-    ld (sc_out_score+1),a
-    ld (sc_status),a
+    ld l,a
+    ld h,a
+    ld (sc_out_score),hl
+    ld (sc_status),hl            ; adjacent depth byte also starts zero
     ld (sc_abort),a
     ld (tm_reason),a
     dec a
@@ -4806,14 +4807,13 @@ sc_valid_cap:
     jp sc_exit
 sc_first_pass:
     ld hl,(sc_root_list)         ; keep the initial legal first move independently
+    push hl
     ld de,sc_out_move            ; of rotations/work in the unfinished pass
     ld bc,3
     ldir
     ; The temporary root triples may now be overwritten by fixed child frames.
-    ld hl,(sc_root_list)
-    push hl
     ld hl,(sc_end)
-    ld de,255
+    ld de,SC_MAX_ROOT
     or a
     sbc hl,de
     ld (sc_root_list),hl
@@ -4839,7 +4839,12 @@ sc_init_order:
     ld hl,(sc_seed_next)
     call cover_fact_74
 
+    ld a,(sc_level)
+    dec a
+    jr z,sc_store_depth          ; L1 gets a bounded coverage pass before normal depth 1
+sc_one_depth:
     ld a,1
+sc_store_depth:
     ld (sc_depth),a
 sc_pass:
     ld (iy+0),2
@@ -4849,7 +4854,8 @@ sc_pass:
     ld (sc_aa),a
     ld (sc_claimed),a
     ld a,(sc_depth)
-    dec a
+    sub 1
+    adc a,0                     ; depth 0 and 1 both use raw root horizon 0
     ld (iy+10),a
     ld a,(sc_count)
     ld (sc_remaining),a
@@ -4937,10 +4943,18 @@ sc_root_advance:
 
     ldir
     ld a,(sc_depth)
+    or a
+    jr nz,sc_publish_depth
+    inc a                       ; published bounded pass is a protected depth-1 result
+sc_publish_depth:
     ld (sc_out_depth),a
     ; At this point the entire pass is published and the root is restored.
     call tm_edge
     jr c,sc_fail
+sc_published_pass:
+    ld a,(sc_depth)
+    or a
+    jp z,sc_one_depth           ; retain root order and incumbent as for any completed pass
     ld hl,(lv_elapsed)
     ld (sc_elapsed),hl
     call sc_root_stop
@@ -4955,38 +4969,35 @@ sc_root_advance:
     inc a
     ld (sc_depth),a
     jp sc_pass
-sc_complete:
-    ld a,1
-    jr sc_exit
-sc_fail:
-    ld a,(sc_abort)
-    cp 2
-    jr nc,sc_complete           ; accepted deadline/key: published choice or fallback
-    ld a,4
-    ld (tm_reason),a
-    ld a,(sc_out_depth)
-    or a
-    jr nz,sc_complete           ; keep the last complete pass unchanged
-    ld a,(sc_out_move)          ; untouched sentinel if no complete legal root list
-    inc a
-    jr z,sc_no_legal_fallback
-    ld a,(sc_pending_move)      ; set only after a fully returned root candidate
-    inc a
-    jr z,sc_complete            ; list is valid; first legal move if no candidate finished
-sc_arena_partial:
-    call cover_fact_16
-
-    call cover_fact_20
-
-
-
-    ldir
-    jr sc_complete
 sc_no_legal_fallback:
     ld a,3                      ; never turn root-generation failure into a commit
 sc_exit:
     ld (sc_status),a
     jp live_search_end
+sc_fail:
+    ld a,(sc_abort)
+    cp 2
+    jr z,sc_keep_partial        ; hard clock: keep its reason and consider a returned move
+    jr nc,sc_complete           ; T keeps the published choice or first legal fallback
+    ld a,4
+    ld (tm_reason),a
+sc_keep_partial:
+    ld a,(sc_out_depth)
+    or a
+    jr nz,sc_complete           ; keep the last complete pass unchanged
+    ld a,(sc_out_move)           ; untouched sentinel if no complete legal root list
+    inc a
+    jr z,sc_no_legal_fallback
+    ld a,(sc_pending_move)       ; set only after a fully returned root candidate
+    inc a
+    jr z,sc_complete            ; list is valid; first legal move if no candidate finished
+sc_arena_partial:
+    call cover_fact_16
+    call cover_fact_20
+    ldir
+sc_complete:
+    ld a,1
+    jr sc_exit
 sc_copy_candidate:
     call sc_undo_addr
 
@@ -5071,7 +5082,7 @@ sc_make_site:
     ld (iy+4),a
     ld a,(hl)
     ld (iy+5),a
-    jr sc_node
+    jp sc_node
 sc_node_done:
     ld c,(iy+4)
     ld b,(iy+5)
@@ -5104,6 +5115,15 @@ sc_child_return:
 ; $62C9: route first. No additional king query before evaluation at $80-$FC.
 ; If generation follows stand pat, the local value is retained.
 sc_node:
+    ld a,(sc_depth)
+    or a
+    jr nz,sc_node_normal
+    ld a,(iy+1)
+    cp 3
+    jr c,sc_node_normal
+    call sc_score_leaf
+    jp sc_node_best             ; L1 pass 1 only: no further selective extension
+sc_node_normal:
     ld a,(iy+10)
     ld b,0
     cp 253
@@ -5115,15 +5135,16 @@ sc_node_route:
     call s3_horizon
     or a
     jr nz,sc_node_clear
-    ld a,(iy+10)
+    call sc_score_leaf
+    or a
+    jr z,sc_node_best
+    jr sc_node_gen
+sc_score_leaf:
     ld b,(iy+1)
     ld c,(iy+0)
 sc_eval_site:
     call ec_leaf
-    call ec_leaf_project
-    or a
-    jr z,sc_node_best
-    jr sc_node_gen
+    jp ec_leaf_project
 sc_node_clear:
     call cover_fact_89
 
@@ -7239,15 +7260,15 @@ lv_hard_yes:
     ret
 
 lv_periods:                     ; little-endian bank, engine turns per period
-    defw 300
+    defw 5400
     defb 60
-    defw 900
+    defw 6300
     defb 60
-    defw 1800
+    defw 7200
     defb 60
-    defw 3600
+    defw 8400
     defb 60
-    defw 3300
+    defw 4650
     defb 30
     defw 6600
     defb 40
